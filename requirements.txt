@@ -1,0 +1,11 @@
+PySide6
+matplotlib
+numpy
+pandas
+openpyxl
+pillow
+
+# Распознавание имён линий из легенды (OCR). Опционально — без них имена
+# просто не подтягиваются, остальное работает.
+rapidocr-onnxruntime   # основной OCR (точнее на этом шрифте)
+# tesseract — системная утилита (запасной OCR): brew install tesseract
