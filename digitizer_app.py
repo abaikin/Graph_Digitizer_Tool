@@ -53,6 +53,50 @@ def _hsv1(rgb3):
     return rgb_to_hsv(np.asarray(rgb3, np.float32).reshape(1, 1, 3))[0, 0]
 
 
+_AXNUM = re.compile(r"[-+]?\d+(?:\.\d+)?[eE][-+]?\d+|[-+]?\d+(?:\.\d+)?")
+
+
+def _parse_number(s):
+    """Достать число из OCR-строки (в т.ч. научная запись «1.06E+05»)."""
+    m = _AXNUM.search(s.replace(" ", ""))
+    if not m:
+        return None
+    try:
+        return float(m.group())
+    except ValueError:
+        return None
+
+
+def _clusters(idx, gap):
+    """Разбить отсортированный массив индексов на группы по разрывам > gap."""
+    if len(idx) == 0:
+        return []
+    return np.split(idx, np.where(np.diff(idx) > gap)[0] + 1)
+
+
+def _ransac_fit(px, val, tol_frac=0.04):
+    """Линейная подгонка value = m*px + c, устойчивая к выбросам OCR (RANSAC)."""
+    px = np.asarray(px, float)
+    val = np.asarray(val, float)
+    n = len(px)
+    if n < 2:
+        return None
+    best, bestn = None, -1
+    for i in range(n):
+        for j in range(i + 1, n):
+            if px[i] == px[j]:
+                continue
+            m = (val[j] - val[i]) / (px[j] - px[i])
+            c = val[i] - m * px[i]
+            tol = tol_frac * abs(m) * (px.max() - px.min()) + 1e-9
+            inl = np.abs(val - (m * px + c)) <= tol
+            if inl.sum() > bestn:
+                bestn, best = int(inl.sum()), inl
+    pts = best if (best is not None and bestn >= 2) else np.ones(n, bool)
+    m, c = np.polyfit(px[pts], val[pts], 1)
+    return float(m), float(c)
+
+
 class Digitizer:
     """Чистая логика оцифровки — без GUI, чтобы было легко тестировать."""
 
@@ -67,6 +111,11 @@ class Digitizer:
         self.plot_box = None
         self.structure_mask = None
         self.legend_entries = []          # [{'swatch':rgb, 'name':str, 'rows':(y0,y1)}]
+        self.x_label = ""                 # подпись оси X из картинки (OCR)
+        self.y_label = ""                 # подпись оси Y из картинки (OCR)
+        self.x_ticks = []                 # значения делений X (для проверки/сетки)
+        self.y_ticks = []                 # значения делений Y
+        self.auto_calibrated = False
         self._tess = shutil.which("tesseract")
         self._rapid = None                # ленивый движок RapidOCR
         self._rapid_failed = False
@@ -77,9 +126,13 @@ class Digitizer:
         self.rgb = np.asarray(img, dtype=np.float32) / 255.0
         self.hsv = rgb_to_hsv(self.rgb)
         h, w, _ = self.rgb.shape
-        self.plot_box = self._calib_box(w, h)
         self.exclude_rects = []
         self.legend_box_override = None
+        self.calib = dict(DEFAULT_CALIB)
+        self.plot_box = self._calib_box(w, h)
+        self.x_label, self.y_label = "", ""
+        self.x_ticks, self.y_ticks = [], []
+        self.auto_calibrate()             # попытка авто-найти оси и откалибровать
         self._analyze()
         return self.rgb
 
@@ -133,6 +186,124 @@ class Digitizer:
         h, w, _ = self.rgb.shape
         return (self.px_to_x(0.0), self.px_to_x(w), self.px_to_y(h), self.px_to_y(0.0))
 
+    # ---- авто-поиск осей и калибровка ---------------------------------------
+    def _detect_plot_box(self):
+        """Прямоугольник области осей = bbox самых длинных линий (рамка/сетка)."""
+        nonwhite = self.rgb.mean(2) < 0.85
+        rowf = nonwhite.mean(1)
+        colf = nonwhite.mean(0)
+        hl = np.where(rowf > 0.5)[0]
+        vl = np.where(colf > 0.5)[0]
+        if len(hl) < 2 or len(vl) < 2:
+            return None
+        return (int(vl.min()), int(vl.max()), int(hl.min()), int(hl.max()))
+
+    def _detect_x_axis(self, text, box):
+        """Деления и подпись оси X из полосы под рамкой. → ([(px, value)], label)."""
+        left, right, top, bottom = box
+        h = text.shape[0]
+        below = text[bottom + 2:min(h, bottom + 220), :]
+        rows_info = []
+        for rg in _clusters(np.where(below.sum(1) > 0)[0], 18):
+            r0, r1 = bottom + 2 + int(rg.min()), bottom + 2 + int(rg.max())
+            xcc = np.where(text[r0:r1 + 1, :].sum(0) > 0)[0]
+            if len(xcc) == 0:
+                continue
+            nums = []
+            for cg in _clusters(xcc, 25):
+                if len(cg) < 4:
+                    continue
+                x0, x1 = int(cg.min()), int(cg.max())
+                v = _parse_number(self._tess_ocr(self.rgb[max(0, r0 - 4):r1 + 5,
+                                                          max(0, x0 - 6):x1 + 7]))
+                if v is not None:
+                    nums.append(((x0 + x1) / 2, v))
+            whole = self._tess_ocr(self.rgb[max(0, r0 - 4):r1 + 5,
+                                            max(0, int(xcc.min()) - 8):int(xcc.max()) + 9])
+            rows_info.append((r0, r1, nums, whole))
+        if not rows_info:
+            return [], ""
+        numrow = max(rows_info, key=lambda p: len(p[2]))
+        xt = numrow[2] if len(numrow[2]) >= 2 else []
+        xlabel = ""
+        for p in rows_info:
+            if p is not numrow and p[0] > numrow[1] and p[3] and _parse_number(p[3]) is None:
+                xlabel = p[3]
+                break
+        return xt, xlabel
+
+    def _detect_y_axis(self, text, box):
+        """Деления и подпись оси Y из полосы слева от рамки. → ([(py, value)], label)."""
+        left, right, top, bottom = box
+        band = text[:, :max(1, left - 6)]
+        yt, lefts = [], []
+        for rg in _clusters(np.where(band.sum(1) > 0)[0], 18):
+            if len(rg) < 8:
+                continue
+            y0, y1 = int(rg.min()), int(rg.max())
+            cc = np.where(text[y0:y1 + 1, :max(1, left - 6)].sum(0) > 0)[0]
+            if len(cc) == 0:
+                continue
+            c0, c1 = int(cc.min()), int(cc.max())
+            cy = (y0 + y1) / 2
+            v = _parse_number(self._tess_ocr(self.rgb[max(0, y0 - 6):y1 + 7,
+                                                      max(0, c0 - 6):c1 + 7]))
+            if v is not None and top <= cy <= bottom + 5:
+                yt.append((cy, v))
+                lefts.append(c0)
+        ylabel = ""
+        if lefts:
+            labels_left = int(np.median(lefts))
+            tcols = text[:, :max(1, labels_left - 10)]
+            rr = np.where(tcols.sum(1) > 0)[0]
+            cx = np.where(tcols.sum(0) > 0)[0]
+            if len(rr) > 20 and len(cx):
+                crop = self.rgb[max(0, int(rr.min()) - 6):int(rr.max()) + 7,
+                                max(0, int(cx.min()) - 6):int(cx.max()) + 7]
+                cands = [self._tess_ocr(crop, rot=90), self._tess_ocr(crop, rot=-90)]
+                ylabel = max(cands, key=lambda s: len(re.sub(r"[^0-9A-Za-zА-Яа-я]", "", s)))
+        return yt, ylabel
+
+    def auto_calibrate(self):
+        """Найти оси, деления и подписи; откалибровать (без хардкода).
+        Возвращает True при успехе. Иначе калибровка остаётся прежней."""
+        self.auto_calibrated = False
+        if self.rgb is None:
+            return False
+        box = self._detect_plot_box()
+        if box is None:
+            return False
+        left, right, top, bottom = box
+        if right - left < 50 or bottom - top < 50:
+            return False
+        bright = self.rgb.mean(2)
+        sat = self.rgb.max(2) - self.rgb.min(2)
+        text = (bright < 0.55) & (sat < 0.3)
+        xt, xlabel = self._detect_x_axis(text, box)
+        yt, ylabel = self._detect_y_axis(text, box)
+        fitx = _ransac_fit([p for p, _ in xt], [v for _, v in xt]) if len(xt) >= 2 else None
+        fity = _ransac_fit([p for p, _ in yt], [v for _, v in yt]) if len(yt) >= 2 else None
+        if not fitx or not fity or fitx[0] == 0 or fity[0] == 0:
+            return False
+        mx, cx = fitx
+        my, cy = fity
+        self.calib = {
+            "px_xl": float(left),   "val_xl": mx * left + cx,
+            "px_xr": float(right),  "val_xr": mx * right + cx,
+            "px_yt": float(top),    "val_yt": my * top + cy,
+            "px_yb": float(bottom), "val_yb": my * bottom + cy,
+        }
+        self.plot_box = (left, right, top, bottom)
+        self.x_label = self._normalize_name(xlabel) if xlabel else ""
+        self.y_label = self._normalize_name(ylabel) if ylabel else ""
+        # значения делений-инлайеров (для проверочной сетки в тех же координатах)
+        tolx = 0.02 * abs(mx) * (right - left) + 1e-9
+        toly = 0.02 * abs(my) * (bottom - top) + 1e-9
+        self.x_ticks = sorted({round(v, 6) for p, v in xt if abs(v - (mx * p + cx)) <= tolx})
+        self.y_ticks = sorted({round(v, 6) for p, v in yt if abs(v - (my * p + cy)) <= toly})
+        self.auto_calibrated = True
+        return True
+
     # ---- структура: сетка и оси ---------------------------------------------
     def _detect_structure(self, grid_frac=0.72, axis_frac=0.5):
         h, w, _ = self.rgb.shape
@@ -185,11 +356,14 @@ class Digitizer:
         res = sorted(res, key=lambda r: r[0][0][0])   # боксы слева-направо
         return " ".join(t for _, t, *_ in res)
 
-    def _tess_ocr(self, crop):
-        """OCR через tesseract (картинка передаётся по stdin, без временных файлов)."""
+    def _tess_ocr(self, crop, rot=0):
+        """OCR через tesseract (картинка передаётся по stdin, без временных файлов).
+        rot — поворот кропа в градусах (для повёрнутой подписи оси Y)."""
         if not self._tess or crop.size == 0:
             return ""
         im = Image.fromarray((np.clip(crop, 0, 1) * 255).astype("uint8")).convert("L")
+        if rot:
+            im = im.rotate(rot, expand=True)
         if im.width < 3 or im.height < 3:
             return ""
         # без бинаризации (grayscale) и с ×4: так корректнее читается
@@ -611,6 +785,35 @@ class MainWindow(QtWidgets.QMainWindow):
         bar3.addWidget(self.name_edit, stretch=1)
         root.addLayout(bar3)
 
+        # --- панель 4: оси (авто-найденные подписи и калибровка) ---
+        bar4 = QtWidgets.QHBoxLayout()
+        self.btn_autoaxes = QtWidgets.QPushButton("Авто-оси")
+        self.btn_autoaxes.setToolTip("Заново автоматически найти оси, деления, подписи "
+                                     "и откалибровать по картинке")
+        self.btn_autoaxes.clicked.connect(self.on_auto_axes)
+        bar4.addWidget(self.btn_autoaxes)
+        bar4.addWidget(QtWidgets.QLabel("Ось X:"))
+        self.xaxis_edit = QtWidgets.QLineEdit()
+        self.xaxis_edit.setToolTip("Подпись оси X (распознана с картинки, можно "
+                                   "исправить). Идёт в название столбца Excel.")
+        self.xaxis_edit.setPlaceholderText("(с картинки)")
+        self.xaxis_edit.textEdited.connect(lambda *_: self._redraw_all())
+        bar4.addWidget(self.xaxis_edit, stretch=1)
+        bar4.addWidget(QtWidgets.QLabel("Ось Y:"))
+        self.yaxis_edit = QtWidgets.QLineEdit()
+        self.yaxis_edit.setToolTip("Подпись оси Y (распознана с картинки, можно "
+                                   "исправить). Идёт в названия столбцов Excel.")
+        self.yaxis_edit.setPlaceholderText("(с картинки)")
+        self.yaxis_edit.textEdited.connect(lambda *_: self._redraw_all())
+        bar4.addWidget(self.yaxis_edit, stretch=1)
+        self.chk_grid = QtWidgets.QCheckBox("Сетка-проверка")
+        self.chk_grid.setToolTip("Зелёная сетка matplotlib на найденных делениях — "
+                                 "должна лечь на сетку картинки, если калибровка верна")
+        self.chk_grid.setChecked(True)
+        self.chk_grid.stateChanged.connect(lambda *_: self._redraw_all())
+        bar4.addWidget(self.chk_grid)
+        root.addLayout(bar4)
+
         # --- основная зона: слева холст, справа панель линий ---
         content = QtWidgets.QHBoxLayout()
         left = QtWidgets.QVBoxLayout()
@@ -799,18 +1002,43 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ax.set_axis_off()
             self.canvas.draw_idle()
             return
-        self.ax.imshow(self.dig.rgb, extent=self.dig.extent(), origin="upper",
+        self.ax.set_axis_on()
+        ext = self.dig.extent()              # данные для ВСЕЙ картинки
+        self.ax.imshow(self.dig.rgb, extent=ext, origin="upper",
                        aspect="auto", zorder=0, interpolation="bilinear")
-        c = self.dig.calib
-        self.ax.set_xlim(min(c["val_xl"], c["val_xr"]), max(c["val_xl"], c["val_xr"]))
-        self.ax.set_ylim(min(c["val_yb"], c["val_yt"]), max(c["val_yb"], c["val_yt"]))
-        self.ax.set_xlabel("X (данные)")
-        self.ax.set_ylabel("Y (данные)")
-        self.ax.set_title("Оси по калибровке — здесь будет отрисовка")
+        # по умолчанию показываем картинку ЦЕЛИКОМ
+        self.ax.set_xlim(ext[0], ext[1])
+        self.ax.set_ylim(ext[2], ext[3])
+        self.ax.set_xlabel(self.xaxis_edit.text().strip() or "X")
+        self.ax.set_ylabel(self.yaxis_edit.text().strip() or "Y")
+        # деления matplotlib — на значениях, считанных с картинки (для сверки)
+        if self.dig.x_ticks:
+            self.ax.set_xticks(self.dig.x_ticks)
+        if self.dig.y_ticks:
+            self.ax.set_yticks(self.dig.y_ticks)
+        # рамка области осей (синяя) + проверочная сетка (зелёная) на делениях
+        l, r, t, b = self.dig.plot_box
+        dxl, dxr = self.dig.px_to_x(l), self.dig.px_to_x(r)
+        dyt, dyb = self.dig.px_to_y(t), self.dig.px_to_y(b)
+        x0d, x1d = min(dxl, dxr), max(dxl, dxr)
+        y0d, y1d = min(dyt, dyb), max(dyt, dyb)
+        self.ax.add_patch(mpatches.Rectangle(
+            (x0d, y0d), x1d - x0d, y1d - y0d, fill=False, edgecolor="#0066ff",
+            lw=1.6, zorder=3))
+        if self.chk_grid.isChecked():
+            for xv in self.dig.x_ticks:
+                self.ax.plot([xv, xv], [y0d, y1d], color="lime", lw=0.8, ls="--",
+                             alpha=0.6, zorder=3)
+            for yv in self.dig.y_ticks:
+                self.ax.plot([x0d, x1d], [yv, yv], color="lime", lw=0.8, ls="--",
+                             alpha=0.6, zorder=3)
+        status = ("оси найдены авто" if self.dig.auto_calibrated
+                  else "авто-оси не найдены — калибруйте вручную")
+        self.ax.set_title(f"Картинка целиком · {status} · синяя рамка — область осей")
         if self.dig.use_auto_legend and self.dig.auto_legend_rect is not None:
             self._draw_rect_px(self.dig.auto_legend_rect, "orange")
-        for r in self.dig.exclude_rects:
-            self._draw_rect_px(r, "magenta")
+        for rect in self.dig.exclude_rects:
+            self._draw_rect_px(rect, "magenta")
         self.canvas.draw_idle()
 
     def _draw_overlays(self):
@@ -902,14 +1130,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.name_edit.clear()
         self.swatch.setStyleSheet("background:#cccccc; border:1px solid #555;")
         self.path_label.setText(path)
+        self.xaxis_edit.setText(self.dig.x_label)
+        self.yaxis_edit.setText(self.dig.y_label)
         self._redraw_base()
         self._set_mode("pick")
         n = len(self.dig.legend_entries)
-        leg = f"легенда: {n} записей" if n else "легенда не найдена"
-        ocr = "" if (self.dig._tess or not self.dig._rapid_failed) else \
-            "  (OCR недоступен — имена линий вводите вручную)"
-        self.status.showMessage(
-            f"Картинка загружена ({leg}). «Добавить линию» → кликните по ней.{ocr}")
+        leg = f"легенда: {n} зап." if n else "легенда не найдена"
+        if self.dig.auto_calibrated:
+            cal = (f"оси авто: X[{self.dig.calib['val_xl']:.3g}…{self.dig.calib['val_xr']:.3g}] "
+                   f"Y[{self.dig.calib['val_yb']:.3g}…{self.dig.calib['val_yt']:.3g}]")
+        else:
+            cal = "оси не найдены — нажмите «Калибровать оси»"
+        self.status.showMessage(f"Картинка загружена. {cal}; {leg}.")
 
     def on_thr_changed(self):
         self.thr_label.setText(f"{self.threshold:.2f}")
@@ -993,6 +1225,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if ln is not None:
             ln.step = float(value)        # шаг по X сохраняется в самой линии
         self._draw_overlays()
+
+    def on_auto_axes(self):
+        if self.dig.rgb is None:
+            return
+        ok = self.dig.auto_calibrate()
+        if ok:
+            self.dig._analyze()           # пересчёт сетки/осей и легенды под новые оси
+            self.xaxis_edit.setText(self.dig.x_label)
+            self.yaxis_edit.setText(self.dig.y_label)
+            for ln in self.lines:         # пересчёт данных линий под новую калибровку
+                ln.result = self.dig.arrays_from_accepted(ln.accepted)
+            self._redraw_all()
+            self.status.showMessage(
+                f"Оси найдены: X[{self.dig.calib['val_xl']:.3g}…{self.dig.calib['val_xr']:.3g}] "
+                f"Y[{self.dig.calib['val_yb']:.3g}…{self.dig.calib['val_yt']:.3g}].")
+        else:
+            self.status.showMessage("Авто-оси не найдены — откалибруйте вручную.")
 
     # ---- режимы ----
     def on_calibrate(self):
@@ -1246,11 +1495,14 @@ class MainWindow(QtWidgets.QMainWindow):
                           "val_xr": vxr, "px_yt": float(yt), "val_yt": vyt,
                           "px_yb": float(yb), "val_yb": vyb}
         self.dig.recalibrated()
+        self.dig.auto_calibrated = False            # калибровка теперь ручная
+        self.dig.x_ticks = sorted({vxl, vxr})       # проверочная сетка по 2 точкам
+        self.dig.y_ticks = sorted({vyt, vyb})
         for ln in self.lines:                       # пересчёт данных по новой калибровке
             ln.result = self.dig.arrays_from_accepted(ln.accepted)
         self._set_mode("pick")
         self._redraw_all()
-        self.status.showMessage("Калибровка завершена. Оси и автодетекты обновлены.")
+        self.status.showMessage("Калибровка завершена вручную. Оси обновлены.")
 
     def refresh_preview(self):
         if self._mask_artist is not None:
@@ -1314,6 +1566,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
+        xlab = self.xaxis_edit.text().strip() or "t (s)"
+        ylab = self.yaxis_edit.text().strip() or "value"
         used = set()
         try:
             with pd.ExcelWriter(path, engine="openpyxl") as xl:
@@ -1322,8 +1576,8 @@ class MainWindow(QtWidgets.QMainWindow):
                         continue
                     x, ymed, ytop, ybot = self._line_series(ln)
                     df = pd.DataFrame({
-                        "t (s)": x, "alpha (median)": ymed,
-                        "alpha (band top)": ytop, "alpha (band bot)": ybot})
+                        xlab: x, f"{ylab} (median)": ymed,
+                        f"{ylab} (band top)": ytop, f"{ylab} (band bot)": ybot})
                     df.to_excel(xl, index=False,
                                 sheet_name=self._sheet_name(ln.name, i, used))
         except Exception as e:  # noqa: BLE001

@@ -24,8 +24,8 @@ import pandas as pd
 # ============================================================================
 # CONFIG — поменяйте пути и при необходимости калибровку
 # ============================================================================
-IMAGE_PATH = "./test/Fig4a_raw.png"          # исходная картинка
-DATA_PATH  = "Fig4a.xlsx"         # Excel (.xlsx) или .csv
+IMAGE_PATH = "./test/Fig4b_2_raw.png"          # исходная картинка
+DATA_PATH  = "./result/Fig4b_2_raw_digitized.xlsx"         # Excel (.xlsx) или .csv
 SHEET = None                      # None → спросить; имя/номер листа; "all" → все листы
 OUTPUT_PATH = "overlay.png"       # куда сохранить (None = не сохранять)
 BAND = True                       # рисовать полосу огибающих, если есть колонки
